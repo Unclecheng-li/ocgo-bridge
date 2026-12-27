@@ -68,6 +68,8 @@ class MockUpstream(BaseHTTPRequestHandler):
             "ua": self.headers.get("User-Agent"),
             "model": payload.get("model"),
             "stream": bool(payload.get("stream")),
+            "reasoning_effort": payload.get("reasoning_effort"),
+            "thinking": payload.get("thinking"),
         })
         if payload.get("stream"):
             body = (b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
@@ -186,6 +188,24 @@ def main():
                            {"role": "user", "content": "more"}]},
              {"Authorization": "Bearer " + KEY})
 
+        # --- thinking cap behaviour -----------------------------------------
+        post("/v1/chat/completions",
+             {"model": "deepseek-v4.1-flash",
+              "reasoning_effort": "max",
+              "messages": [{"role": "user", "content": "cap-max"}]},
+             {"Authorization": "Bearer " + KEY})
+        post("/v1/chat/completions",
+             {"model": "deepseek-v4.1-flash",
+              "thinking": {"type": "disabled"},
+              "messages": [{"role": "user", "content": "cap-disabled"}]},
+             {"Authorization": "Bearer " + KEY})
+        post("/v1/messages",
+             {"model": "deepseek-v4.1-flash",
+              "max_tokens": 1024,
+              "thinking": {"type": "enabled", "budget_tokens": 16000},
+              "messages": [{"role": "user", "content": "cap-budget"}]},
+             {"x-api-key": KEY, "anthropic-version": "2023-06-01"})
+
         checks = [
             ("every request carries x-opencode-session",
              all(r["session"] for r in seen)),
@@ -198,7 +218,16 @@ def main():
             ("model ids normalised to valid lowercase ids",
              all(r["model"] in VALID_IDS for r in seen)),
             ("session id stable across turns of one conversation",
-             seen[-1]["session"] == seen[-2]["session"]),
+             seen[-4]["session"] == seen[-5]["session"]),
+            ("default reasoning_effort=medium injected on OpenAI requests",
+             seen[0]["reasoning_effort"] == "medium"),
+            ("explicit reasoning_effort=max clamped to high",
+             seen[-3]["reasoning_effort"] == "high"),
+            ("explicit thinking.type=disabled preserved without reasoning_effort",
+             seen[-2]["thinking"] == {"type": "disabled"}
+             and seen[-2]["reasoning_effort"] is None),
+            ("Anthropic thinking.budget_tokens clamped to 4096",
+             seen[-1]["thinking"] == {"type": "enabled", "budget_tokens": 4096}),
         ]
 
         print("")

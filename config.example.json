@@ -5,5 +5,8 @@
   "model": "deepseek-v4.1-flash",
   "host": "127.0.0.1",
   "port": 8787,
-  "http_proxy": ""
+  "http_proxy": "",
+  "default_reasoning_effort": "medium",
+  "max_reasoning_effort": "high",
+  "max_thinking_tokens": 4096
 }
