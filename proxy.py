@@ -106,6 +106,46 @@ KNOWN_IDS = set(MODEL_MAP.values()) | {
 }
 DEFAULT_MODEL = str(cfg("model", "OPENCODE_GO_MODEL", MODEL_DEFAULT))
 
+# Configurable thinking limits (default: balance latency/cost vs quality).
+# Set default_reasoning_effort="" to stop injecting a default; set
+# max_reasoning_effort="" or max_thinking_tokens=0 to disable clamping.
+DEFAULT_REASONING_EFFORT = str(
+    cfg("default_reasoning_effort", "OPENCODE_GO_DEFAULT_REASONING_EFFORT", "medium")
+).strip().lower()
+MAX_REASONING_EFFORT = str(
+    cfg("max_reasoning_effort", "OPENCODE_GO_MAX_REASONING_EFFORT", "high")
+).strip().lower()
+MAX_THINKING_TOKENS = int(
+    cfg("max_thinking_tokens", "OPENCODE_GO_MAX_THINKING_TOKENS", 4096)
+)
+EFFORT_RANK = {
+    "none": 0,
+    "minimal": 1,
+    "low": 2,
+    "medium": 3,
+    "high": 4,
+    "xhigh": 5,
+    "max": 6,
+}
+
+# Models verified on https://opencode.ai/inference/go/v1 (2026-12-27) to accept
+# reasoning_effort (OpenAI) or output_config.effort (Anthropic).
+REASONING_EFFORT_MODELS = {
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-fast",
+    "deepseek-v4-pro",
+    "deepseek-v4-flash",
+    "glm-5.3",
+    "glm-5.3-flash",
+    "glm-5.3-fast",
+    "glm-5.4",
+    "kimi-k3",
+    "kimi-k3.1-pro",
+    "kimi-k3.1-pro-fast",
+    "kimi-k3.2-flash",
+}
+ANTHROPIC_EFFORT_MODELS = {"claude-haiku-5-5"}
+
 
 def build_opener():
     """构造上游 opener, 显式忽略环境里的 HTTP(S)_PROXY。
@@ -137,6 +177,73 @@ def resolve_model(model):
     if low in KNOWN_IDS:
         return low, raw != low
     return DEFAULT_MODEL, raw != DEFAULT_MODEL
+
+
+def apply_thinking_cap(model, payload, anthropic):
+    """Apply default and maximum thinking limits while respecting explicit opt-out."""
+    actions = []
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict):
+        ttype = str(thinking.get("type") or "").lower()
+        if ttype == "disabled":
+            return actions
+        if ttype == "enabled" and MAX_THINKING_TOKENS > 0:
+            bt = thinking.get("budget_tokens")
+            if isinstance(bt, (int, float)) and bt > MAX_THINKING_TOKENS:
+                thinking["budget_tokens"] = MAX_THINKING_TOKENS
+                actions.append(
+                    "thinking.budget_tokens=%d->%d" % (int(bt), MAX_THINKING_TOKENS)
+                )
+
+    cap_rank = EFFORT_RANK.get(MAX_REASONING_EFFORT)
+    if anthropic:
+        if model not in ANTHROPIC_EFFORT_MODELS:
+            return actions
+        oc = payload.get("output_config")
+        cur = oc.get("effort") if isinstance(oc, dict) else None
+        if cur is not None:
+            cur_l = str(cur).strip().lower()
+            cur_r = EFFORT_RANK.get(cur_l)
+            if cap_rank is not None and cur_r is not None and cur_r > cap_rank:
+                oc["effort"] = MAX_REASONING_EFFORT
+                actions.append(
+                    "output_config.effort=%s->%s" % (cur_l, MAX_REASONING_EFFORT)
+                )
+        elif DEFAULT_REASONING_EFFORT and not isinstance(thinking, dict):
+            eff = DEFAULT_REASONING_EFFORT
+            eff_r = EFFORT_RANK.get(eff)
+            if cap_rank is not None and eff_r is not None and eff_r > cap_rank:
+                eff = MAX_REASONING_EFFORT
+            if not isinstance(oc, dict):
+                oc = {}
+                payload["output_config"] = oc
+            oc["effort"] = eff
+            actions.append("output_config.effort=default:%s" % eff)
+        return actions
+
+    # OpenAI Chat Completions path
+    if model not in REASONING_EFFORT_MODELS:
+        return actions
+    cur = payload.get("reasoning_effort")
+    if cur is not None:
+        cur_l = str(cur).strip().lower()
+        cur_r = EFFORT_RANK.get(cur_l)
+        if cap_rank is not None and cur_r is not None and cur_r > cap_rank:
+            payload["reasoning_effort"] = MAX_REASONING_EFFORT
+            actions.append(
+                "reasoning_effort=%s->%s" % (cur_l, MAX_REASONING_EFFORT)
+            )
+    elif DEFAULT_REASONING_EFFORT and not isinstance(thinking, dict):
+        eff = DEFAULT_REASONING_EFFORT
+        # kimi-k3 only advertises ['max'] in catalog; live test verified 'low' works.
+        if model == "kimi-k3" and eff == "medium":
+            eff = "low"
+        eff_r = EFFORT_RANK.get(eff)
+        if cap_rank is not None and eff_r is not None and eff_r > cap_rank:
+            eff = MAX_REASONING_EFFORT
+        payload["reasoning_effort"] = eff
+        actions.append("reasoning_effort=default:%s" % eff)
+    return actions
 
 # 日志默认写在 proxy.py 旁边。允许 OPENCODE_GO_LOG 覆盖: 自检脚本会把日志
 # 指到临时文件, 免得测试流量混进生产日志 —— 排错第一步就是看 proxy.log,
@@ -347,6 +454,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if changed:
             log("model mapped: %s -> %s" % (model, resolved))
             payload["model"] = resolved
+
+        # 思考上限: 未显式指定时注入默认档位, 超限时钳制, 显式 disabled 原样透传
+        cap_actions = apply_thinking_cap(resolved, payload, anthropic)
+        if cap_actions:
+            log("thinking cap for %s: %s" % (resolved, ";".join(cap_actions)))
+            changed = True
+
+        if changed:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
         # Claude 默认模型的兜底: Anthropic 侧若未指定模型, 用默认而不是原样转发
@@ -460,6 +575,14 @@ def main():
         log("fallback key loaded (%d chars) - clients may also send their own" % len(FALLBACK_KEY))
     else:
         log("no fallback key; clients must send Authorization / x-api-key")
+    log(
+        "thinking cap: default_effort=%s max_effort=%s max_thinking_tokens=%d"
+        % (
+            DEFAULT_REASONING_EFFORT or "(off)",
+            MAX_REASONING_EFFORT or "(off)",
+            MAX_THINKING_TOKENS,
+        )
+    )
 
     try:
         srv = ExclusiveThreadingHTTPServer((args.host, args.port), ProxyHandler)
